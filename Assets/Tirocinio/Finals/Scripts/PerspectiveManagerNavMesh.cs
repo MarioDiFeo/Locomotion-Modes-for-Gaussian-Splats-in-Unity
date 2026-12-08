@@ -47,8 +47,7 @@ namespace StarterAssets
         private GroundRaycasterNavMesh _groundRaycaster;
         private bool _isThirdPerson;
 
-        private float offset1;
-        private float offset3;
+      
 
         
 
@@ -64,8 +63,7 @@ namespace StarterAssets
         {
             SetUpUI();
             SetUpRails();
-            offset1 = fpsController.transform.position.y;
-            offset3 = tpsController.transform.position.y;
+            CalibrateFirstPersonCameraToArmature();
             _groundRaycaster = FindFirstObjectByType<GroundRaycasterNavMesh>(FindObjectsInactive.Include);
             _isThirdPerson = startInThirdPerson;
             CurrentMovementMode = initialMovementMode;
@@ -189,12 +187,53 @@ namespace StarterAssets
                     showcaseController.StopShowcase();
             }
         }
+        private float GetStandingPivotOffset(CharacterController cc, Transform target)
+        {
+            if (cc == null || target == null) return 0f;
+            return -(cc.center.y - cc.height * 0.5f) * target.lossyScale.y + cc.skinWidth;
+        }
+
+        private void CalibrateFirstPersonCameraToArmature()
+        {
+            if (fpsController == null || tpsController == null) return;
+            if (fpsController.CinemachineCameraTarget == null || tpsController.CinemachineCameraTarget == null) return;
+
+            CharacterController tpsCC = tpsController.GetComponent<CharacterController>();
+            float tpsStandingOffset = GetStandingPivotOffset(tpsCC, tpsController.transform);
+            float tpsCamHeightAbovePivot = tpsController.CinemachineCameraTarget.transform.position.y - tpsController.transform.position.y;
+            float targetEyeHeightFromGround = tpsStandingOffset + tpsCamHeightAbovePivot;
+
+            fpsController.SetDefaultEyeHeightFromGround(targetEyeHeightFromGround);
+        }
+
+        private float ResolveThirdPersonY(Vector3 fpsPos, Vector3 fpsCamWorldPos, float tpsStandingOffset)
+        {
+            LayerMask groundMask = tpsController.GroundLayers.value != 0
+                ? tpsController.GroundLayers
+                : fpsController.GroundLayers;
+
+            float rayStartY = Mathf.Max(fpsPos.y, fpsCamWorldPos.y) + 0.8f;
+            float rayDistance = 12f + Mathf.Abs(fpsController.CurrentHeightOffset);
+            Vector3 origin = new Vector3(fpsCamWorldPos.x, rayStartY, fpsCamWorldPos.z);
+
+            if (groundMask.value != 0 &&
+                Physics.Raycast(origin, Vector3.down, out RaycastHit hit, rayDistance, groundMask, QueryTriggerInteraction.Ignore))
+            {
+                return hit.point.y + tpsStandingOffset;
+            }
+
+            return fpsPos.y - fpsController.GetCurrentPivotOffsetFromGround() + tpsStandingOffset;
+        }
+
         public void TogglePerspective()
         {
             if (!_isThirdPerson)
             {
                 // 1ª -> 3ª persona
-                Vector3 currentPos = fpsController.transform.position;
+                Vector3 fpsPos = fpsController.transform.position;
+                Vector3 fpsCamWorldPos = fpsController.CinemachineCameraTarget != null
+                    ? fpsController.CinemachineCameraTarget.transform.position
+                    : fpsPos;
                 float currentYaw = fpsController.transform.eulerAngles.y;
                 MovementMode currentMode = fpsController.CurrentMovementMode;
                 Node currentNode = fpsController.CurrentNode;
@@ -202,8 +241,22 @@ namespace StarterAssets
                 player1stRoot.SetActive(false);
                 player3rdRoot.SetActive(true);
 
-                currentPos.y += offset3 - offset1;
-                TeleportCharacter(tpsController.transform, currentPos, currentYaw);
+                CharacterController tpsCC = tpsController.GetComponent<CharacterController>();
+                float tpsStandingOffset = GetStandingPivotOffset(tpsCC, tpsController.transform);
+
+                // Applica prima lo yaw per calcolare l'eventuale offset XZ del target di PlayerArmature
+                TeleportCharacter(tpsController.transform, tpsController.transform.position, currentYaw);
+                Vector3 tpsCamOffset = tpsController.CinemachineCameraTarget != null
+                    ? tpsController.CinemachineCameraTarget.transform.position - tpsController.transform.position
+                    : Vector3.zero;
+
+                Vector3 targetPos = new Vector3(
+                    fpsCamWorldPos.x - tpsCamOffset.x,
+                    ResolveThirdPersonY(fpsPos, fpsCamWorldPos, tpsStandingOffset),
+                    fpsCamWorldPos.z - tpsCamOffset.z
+                );
+
+                TeleportCharacter(tpsController.transform, targetPos, currentYaw);
 
                 if (_groundRaycaster != null)
                     _groundRaycaster.SetTargetPlayer(tpsController.gameObject);
@@ -214,15 +267,32 @@ namespace StarterAssets
             else
             {
                 // 3ª -> 1ª persona
-                Vector3 currentPos = tpsController.transform.position;
-                float currentYaw = tpsController.transform.eulerAngles.y;
+                Vector3 tpsCamWorldPos = tpsController.CinemachineCameraTarget != null
+                    ? tpsController.CinemachineCameraTarget.transform.position
+                    : tpsController.transform.position;
+                float currentYaw = tpsController.CinemachineCameraTarget != null
+                    ? tpsController.CinemachineCameraTarget.transform.eulerAngles.y
+                    : tpsController.transform.eulerAngles.y;
                 MovementMode currentMode = tpsController.CurrentMovementMode;
                 Node currentNode = tpsController.CurrentNode;
 
                 player3rdRoot.SetActive(false);
                 player1stRoot.SetActive(true);
-                currentPos.y += offset1 - offset3;
-                TeleportCharacter(fpsController.transform, currentPos, currentYaw);
+
+                // Reset dell'eventuale modifica di altezza dovuta a rotaie o annotazioni
+                fpsController.ResetHeightOffset();
+
+                if (fpsController.CinemachineCameraTarget != null)
+                    fpsController.CinemachineCameraTarget.transform.localRotation = Quaternion.identity;
+
+                TeleportCharacter(fpsController.transform, fpsController.transform.position, currentYaw);
+                Vector3 fpsCamOffset = fpsController.CinemachineCameraTarget != null
+                    ? fpsController.CinemachineCameraTarget.transform.position - fpsController.transform.position
+                    : Vector3.zero;
+
+                // Fa coincidere il CinemachineCameraTarget della capsula esattamente con quello di PlayerArmature
+                Vector3 targetFpsPos = tpsCamWorldPos - fpsCamOffset;
+                TeleportCharacter(fpsController.transform, targetFpsPos, currentYaw);
 
                 if (_groundRaycaster != null)
                     _groundRaycaster.SetTargetPlayer(fpsController.gameObject);
@@ -233,7 +303,6 @@ namespace StarterAssets
 
             CurrentMovementMode = _isThirdPerson ? tpsController.CurrentMovementMode : fpsController.CurrentMovementMode;
         }
-
         private void TeleportCharacter(Transform target, Vector3 position, float yaw)
         {
             CharacterController cc = target.GetComponent<CharacterController>();

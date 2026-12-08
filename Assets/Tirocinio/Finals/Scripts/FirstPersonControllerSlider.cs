@@ -90,11 +90,17 @@ namespace StarterAssets
         private float _annotationTargetPitch;
         private float _annotationDuration;
         private float _annotationElapsed;
-        [Header("Raycast Ground Height")]
-        [Tooltip("Altezza aggiuntiva rispetto alla normale quota di appoggio (0 = stessa altezza di Free)")]
-        public float ExtraHeightFromGround = 0f;
+
+        [Header("Uniform Ground Height")]
+        [Tooltip("Velocità con cui la capsula segue scale e rampe in modalità Raycast")]
         public float HeightSmoothSpeed = 10.0f;
+
         private float _smoothedY;
+        private float _runtimeHeightOffset = 0f;
+        private Vector3 _baseControllerCenter;
+        private bool _controllerInitialized = false;
+
+        public float CurrentHeightOffset => _runtimeHeightOffset;
         private void Awake()
         {
             _controller = GetComponent<CharacterController>();
@@ -105,7 +111,7 @@ namespace StarterAssets
 
         private void Start()
         {
-            _controller.Move(new Vector3(0, ExtraHeightFromGround, 0));
+            
             _jumpTimeoutDelta = JumpTimeout;
             _fallTimeoutDelta = FallTimeout;
 
@@ -139,9 +145,13 @@ namespace StarterAssets
         private void LateUpdate()
         {
             if (CurrentMovementMode == MovementMode.Showcase) return;
-            if (CurrentMovementMode == MovementMode.Raycast)
+            if (CurrentMovementMode == MovementMode.Raycast && !_isMovingToAnnotation)
             {
                 FollowGroundSmooth();
+            }
+            else
+            {
+                _smoothedY = transform.position.y;
             }
             CameraRotation();
         }
@@ -180,8 +190,10 @@ namespace StarterAssets
             _isMovingToAnnotation = false;
             _annotationTarget = null;
 
-            if (CurrentMovementMode == MovementMode.Free && _controller != null)
-                _controller.enabled = true;
+            CaptureCurrentHeightOffsetFromGround();
+
+            if (CurrentMovementMode == MovementMode.Free)
+                EnableCharacterControllerSafely();
         }
 
         private void AnnotationMovementLogic()
@@ -212,8 +224,10 @@ namespace StarterAssets
                 _isMovingToAnnotation = false;
                 _annotationTarget = null;
 
-                if (CurrentMovementMode == MovementMode.Free && _controller != null)
-                    _controller.enabled = true;
+                CaptureCurrentHeightOffsetFromGround();
+
+                if (CurrentMovementMode == MovementMode.Free)
+                    EnableCharacterControllerSafely();
             }
         }
 
@@ -260,22 +274,123 @@ namespace StarterAssets
             Vector2 nodeXZ = new Vector2(node.transform.position.x, node.transform.position.z);
             return Vector2.Distance(playerXZ, nodeXZ) <= threshold;
         }
-        
 
-        
 
-        private float GetStandingPivotOffset()
+
+
+        private void EnsureControllerInitialized()
         {
+            if (_controllerInitialized) return;
+            if (_controller == null) _controller = GetComponent<CharacterController>();
+            if (_controller != null)
+            {
+                _baseControllerCenter = _controller.center;
+                _controllerInitialized = true;
+            }
+        }
+
+        public float GetBaseStandingPivotOffset()
+        {
+            EnsureControllerInitialized();
             if (_controller == null) return 0f;
-            return -(_controller.center.y - _controller.height * 0.5f) * transform.lossyScale.y + _controller.skinWidth;
+            return -(_baseControllerCenter.y - _controller.height * 0.5f) * transform.lossyScale.y + _controller.skinWidth;
+        }
+
+        public float GetCurrentPivotOffsetFromGround()
+        {
+            return GetBaseStandingPivotOffset() + _runtimeHeightOffset;
+        }
+
+        /// <summary>
+        /// Regola la quota locale del CinemachineCameraTarget della capsula affinché coincida
+        /// con l'altezza da terra del CinemachineCameraTarget di PlayerArmature.
+        /// </summary>
+        public void SetDefaultEyeHeightFromGround(float targetEyeHeightFromGround)
+        {
+            EnsureControllerInitialized();
+            if (CinemachineCameraTarget == null) return;
+
+            float desiredWorldOffsetY = targetEyeHeightFromGround - GetBaseStandingPivotOffset();
+            Transform camTarget = CinemachineCameraTarget.transform;
+
+            if (camTarget.parent != null)
+            {
+                Vector3 desiredWorldPos = camTarget.position;
+                desiredWorldPos.y = transform.position.y + desiredWorldOffsetY;
+                Vector3 localPos = camTarget.parent.InverseTransformPoint(desiredWorldPos);
+                camTarget.localPosition = new Vector3(camTarget.localPosition.x, localPos.y, camTarget.localPosition.z);
+            }
+        }
+
+        /// <summary>
+        /// Ripristina l'altezza standard (usato allo swap da 3ª a 1ª persona).
+        /// </summary>
+        public void ResetHeightOffset()
+        {
+            EnsureControllerInitialized();
+            _runtimeHeightOffset = 0f;
+            ApplyRuntimeHeightOffsetToController();
+            _smoothedY = transform.position.y;
+        }
+
+        private void ApplyRuntimeHeightOffsetToController()
+        {
+            EnsureControllerInitialized();
+            if (_controller == null) return;
+
+            float scaleY = Mathf.Max(Mathf.Abs(transform.lossyScale.y), 0.0001f);
+            Vector3 center = _baseControllerCenter;
+            center.y -= _runtimeHeightOffset / scaleY;
+            _controller.center = center;
+            Physics.SyncTransforms();
+        }
+
+        private bool TryGetGroundY(Vector3 position, out float groundY)
+        {
+            float upOffset = 0.8f + Mathf.Max(0f, -_runtimeHeightOffset);
+            float maxDistance = upOffset + Mathf.Max(0f, GetCurrentPivotOffsetFromGround()) + 8.0f;
+            Vector3 origin = new Vector3(position.x, position.y + upOffset, position.z);
+
+            if (GroundLayers.value != 0 &&
+                Physics.Raycast(origin, Vector3.down, out RaycastHit hit, maxDistance, GroundLayers, QueryTriggerInteraction.Ignore))
+            {
+                groundY = hit.point.y;
+                return true;
+            }
+
+            groundY = position.y;
+            return false;
+        }
+
+        /// <summary>
+        /// Registra l'eventuale variazione di altezza rispetto al terreno introdotta da una rotaia o annotazione.
+        /// </summary>
+        private void CaptureCurrentHeightOffsetFromGround()
+        {
+            EnsureControllerInitialized();
+
+            Vector3 origin = new Vector3(transform.position.x, transform.position.y + 1.2f, transform.position.z);
+            if (GroundLayers.value == 0 ||
+                !Physics.Raycast(origin, Vector3.down, out RaycastHit hit, 15.0f, GroundLayers, QueryTriggerInteraction.Ignore))
+            {
+                return;
+            }
+
+            float newOffset = transform.position.y - (hit.point.y + GetBaseStandingPivotOffset());
+            if (Mathf.Abs(newOffset) < 0.02f)
+                newOffset = 0f;
+
+            _runtimeHeightOffset = newOffset;
+            ApplyRuntimeHeightOffsetToController();
+            _smoothedY = transform.position.y;
         }
 
         private void FollowGroundSmooth()
         {
-            Vector3 origin = new Vector3(transform.position.x, _smoothedY + ExtraHeightFromGround, transform.position.z);
-            if (Physics.Raycast(origin, Vector3.down, out RaycastHit hit, 5.0f, GroundLayers, QueryTriggerInteraction.Ignore))
+            Vector3 probePos = new Vector3(transform.position.x, _smoothedY, transform.position.z);
+            if (TryGetGroundY(probePos, out float groundY))
             {
-                float targetY = hit.point.y + GetStandingPivotOffset() + ExtraHeightFromGround;
+                float targetY = groundY + GetCurrentPivotOffsetFromGround();
                 _smoothedY = Mathf.Lerp(_smoothedY, targetY, 1f - Mathf.Exp(-HeightSmoothSpeed * Time.deltaTime));
 
                 Vector3 pos = transform.position;
@@ -283,6 +398,31 @@ namespace StarterAssets
                 transform.position = pos;
                 Physics.SyncTransforms();
             }
+        }
+
+        private void EnableCharacterControllerSafely()
+        {
+            EnsureControllerInitialized();
+            if (_controller == null) return;
+
+            ApplyRuntimeHeightOffsetToController();
+            _controller.enabled = false;
+
+            if (TryGetGroundY(transform.position, out float groundY))
+            {
+                float minSafeY = groundY + GetCurrentPivotOffsetFromGround();
+                if (transform.position.y < minSafeY - 0.02f)
+                {
+                    Vector3 pos = transform.position;
+                    pos.y = minSafeY + 0.01f;
+                    transform.position = pos;
+                }
+            }
+
+            _verticalVelocity = 0f;
+            _smoothedY = transform.position.y;
+            Physics.SyncTransforms();
+            _controller.enabled = true;
         }
 
         public void SyncAfterPerspectiveSwitch(float yaw, MovementMode mode, Node node, bool alignToInitialNode)
@@ -298,6 +438,7 @@ namespace StarterAssets
 
             if (alignToInitialNode && CurrentNode != null)
             {
+                CaptureCurrentHeightOffsetFromGround();
                 bool wasEnabled = _controller != null && _controller.enabled;
                 if (_controller != null) _controller.enabled = false;
                 Vector3 pos = CurrentNode.transform.position;
@@ -306,7 +447,7 @@ namespace StarterAssets
                 Physics.SyncTransforms();
                 if (_controller != null) _controller.enabled = wasEnabled;
             }
-
+            _smoothedY = transform.position.y;
             SetMovementMode(mode, isInitialSetup: true);
         }
 
@@ -315,11 +456,21 @@ namespace StarterAssets
             if (!isInitialSetup && CurrentMovementMode == newMode) return;
 
             CurrentMovementMode = newMode;
+
+            // 1. Salva lo stato prima di azzerarlo, per sapere se stavamo cambiando quota su una rotaia
+            bool wasMovingOnRail = _isMovingOnRail;
+
             CancelAnnotationMovement();
             StopRailPreparation();
             _isMovingOnRail = false;
             _targetNode = null;
             _verticalVelocity = 0f;
+
+            // 2. Se hai cambiato modalità a metà tragitto su una rotaia, salva l'altezza raggiunta
+            if (wasMovingOnRail)
+            {
+                CaptureCurrentHeightOffsetFromGround();
+            }
 
             if (_groundRaycaster == null)
                 _groundRaycaster = FindFirstObjectByType<GroundRaycasterNavMesh>(FindObjectsInactive.Include);
@@ -384,7 +535,11 @@ namespace StarterAssets
 
         private void GroundedCheck()
         {
-            Vector3 spherePosition = new Vector3(transform.position.x, transform.position.y - GroundedOffset, transform.position.z);
+            Vector3 spherePosition = new Vector3(
+                transform.position.x,
+                transform.position.y - _runtimeHeightOffset - GroundedOffset,
+                transform.position.z
+            );
             Grounded = Physics.CheckSphere(spherePosition, GroundedRadius, GroundLayers, QueryTriggerInteraction.Ignore);
         }
 
@@ -485,6 +640,7 @@ namespace StarterAssets
                     Physics.SyncTransforms();
                     CurrentNode = _targetNode;
                     _isMovingOnRail = false;
+                    CaptureCurrentHeightOffsetFromGround();
                     // Il nodo di arrivo resta alzato e in rotazione
                     SetInhabitedNode(CurrentNode);
                 }
@@ -620,9 +776,13 @@ namespace StarterAssets
             Color transparentGreen = new Color(0.0f, 1.0f, 0.0f, 0.35f);
             Color transparentRed = new Color(1.0f, 0.0f, 0.0f, 0.35f);
 
+            float heightOffset = Application.isPlaying ? _runtimeHeightOffset : 0f;
             Gizmos.color = Grounded ? transparentGreen : transparentRed;
-            Gizmos.DrawSphere(new Vector3(transform.position.x, transform.position.y - GroundedOffset, transform.position.z), GroundedRadius);
+            Gizmos.DrawSphere(
+                new Vector3(transform.position.x, transform.position.y - heightOffset - GroundedOffset, transform.position.z),
+                GroundedRadius
+            );
         }
-        
+
     }
 }

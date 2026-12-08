@@ -4,9 +4,9 @@ AssetOrigin:
   serializedVersion: 1
   productId: 408282
   packageName: Construction Site Essentials
-  packageVersion: 1.3.0
+  packageVersion: 1.4.0
   assetPath: Assets/ConstructionSiteEssentials/CollectionAdditions/Collision/CSE_Site_Cable_Reel_Collision.fbx
-  uploadId: 1056812
+  uploadId: 1067360
 ModelImporter:
   serializedVersion: 24300
   internalIDToNameTable: []
